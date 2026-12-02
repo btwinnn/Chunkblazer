@@ -66,9 +66,6 @@ public class PlayerSyncRequest
 	/** All skill XP */
 	private Map<String, Integer> skillXp;
 
-	/** Current region ID */
-	private int currentRegionId;
-
 	/** List of unlocked region IDs */
 	private List<Integer> unlockedRegions;
 

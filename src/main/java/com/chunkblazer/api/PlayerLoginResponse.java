@@ -171,6 +171,10 @@ public class PlayerLoginResponse
 		@SerializedName("spend_reset")
 		private int spendReset;
 
+		/** The server reads a gzipped sync body. False from older servers, which can't. */
+		@SerializedName("sync_gzip")
+		private boolean syncGzip;
+
 		/** Spendable Boss Tokens as the server works them out. Null from older servers. */
 		@SerializedName("boss_tokens")
 		private Integer bossTokens;

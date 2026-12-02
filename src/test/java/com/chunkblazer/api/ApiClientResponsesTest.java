@@ -162,11 +162,11 @@ class ApiClientResponsesTest
 		assertEquals(3, get(api.reportNpcKill(NpcKillReport.builder().taskId("t").build())).getPointsAwarded());
 		assertEquals("http://api.test/api/v1/events/npc-kill", sent.get(0).url().toString());
 		answer(500, "");
-		assertEquals("Server error: 500", get(api.reportSkillChange(SkillChangeReport.builder().taskId("t").build())).getErrorMessage());
-		assertEquals("http://api.test/api/v1/events/skill-change", sent.get(1).url().toString());
+		assertEquals("Server error: 500", get(api.reportItemEquipped(ItemEquippedReport.builder().taskId("t").build())).getErrorMessage());
+		assertEquals("http://api.test/api/v1/events/item-equipped", sent.get(1).url().toString());
 		dropConnection = true;
-		assertEquals("Network error", get(api.reportItemEquipped(ItemEquippedReport.builder().taskId("t").build())).getErrorMessage());
-		assertEquals("http://api.test/api/v1/events/item-equipped", sent.get(2).url().toString());
+		assertEquals("Network error", get(api.reportNpcKill(NpcKillReport.builder().taskId("t").build())).getErrorMessage());
+		assertEquals("http://api.test/api/v1/events/npc-kill", sent.get(2).url().toString());
 	}
 
 	@Test
@@ -199,5 +199,45 @@ class ApiClientResponsesTest
 		okio.Buffer none = new okio.Buffer();
 		sent.get(2).body().writeTo(none);
 		assertFalse(none.readUtf8().contains("account_hash"));
+	}
+
+	/**
+	 * Sync goes up gzipped only once login has said the server reads it, and inflates
+	 * back to the same JSON. Before that, or against an older server, it stays plain.
+	 */
+	@Test
+	void syncGzipsWhenAllowed() throws Exception
+	{
+		answer(200, "{}");
+		PlayerSyncRequest req = PlayerSyncRequest.builder().regionRolledTasks("12850:obtain_egg,defeat_duck").build();
+		get(api.syncPlayerState(req));
+		assertEquals(null, sent.get(0).header("Content-Encoding"));
+
+		api.setSyncGzip(true);
+		get(api.syncPlayerState(req));
+		Request zipped = sent.get(1);
+		assertEquals("gzip", zipped.header("Content-Encoding"));
+		okio.Buffer raw = new okio.Buffer();
+		zipped.body().writeTo(raw);
+		String inflated = okio.Okio.buffer(new okio.GzipSource(raw)).readUtf8();
+		assertEquals(new Gson().toJson(req), inflated);
+
+		// Refused as unreadable: the next sync goes plain, so a proxy that mangles
+		// compressed bodies costs one sync, not every sync after it.
+		answer(400, "{\"error\":\"bad_request\"}");
+		get(api.syncPlayerState(req));
+		assertEquals("gzip", sent.get(2).header("Content-Encoding"));
+		answer(200, "{}");
+		get(api.syncPlayerState(req));
+		assertEquals(null, sent.get(3).header("Content-Encoding"));
+	}
+
+	/** Login's sync_gzip parses; an older server leaves it out, which reads as false. */
+	@Test
+	void loginReadsSyncGzip()
+	{
+		Gson gson = new Gson();
+		assertTrue(gson.fromJson("{\"player\":{\"sync_gzip\":true}}", PlayerLoginResponse.class).getPlayer().isSyncGzip());
+		assertFalse(gson.fromJson("{\"player\":{}}", PlayerLoginResponse.class).getPlayer().isSyncGzip());
 	}
 }

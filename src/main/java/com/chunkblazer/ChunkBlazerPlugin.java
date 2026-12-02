@@ -242,11 +242,6 @@ public class ChunkBlazerPlugin extends Plugin
 	private final List<NuzlockeChunk> allChunks = new ArrayList<>();
 	private final Map<Integer, NuzlockeChunk> chunksByRegionId = new HashMap<>();
 
-	// Area/chunk label used for tasks that belong to no chunk by design. Kept in
-	// one place because it appears in the Completed Tasks area filter, the chunk
-	// column of the completed cards, and the area-bucket lookup.
-	public static final String GLOBAL_AREA_NAME = "Global";
-
 	// taskIDs belonging to the Global Tasks pool. Lets region-oriented code tell
 	// "this task has no chunk by design" apart from "this task's chunk is
 	// missing", which otherwise both surface as region -1.
@@ -287,6 +282,14 @@ public class ChunkBlazerPlugin extends Plugin
 	/** Handle for the periodic save-state sync; cancelled on shutDown(). */
 	private ScheduledFuture<?> syncFuture;
 	private static final long SYNC_INTERVAL_SECONDS = 30;
+
+	// An unchanged sync is skipped until this long after the last accepted one, so on the
+	// 30 second tick it still goes out about every 90 seconds. Sync is the server's only
+	// sign of life: it counts a player online for 2 minutes and reads 3 quiet ones as a logout.
+	private static final long SYNC_KEEPALIVE_MS = 60_000L;
+
+	// The last sync body the server accepted, with its timestamp zeroed.
+	private volatile String lastSyncedBody;
 
 	/**
 	 * Verification handshake state. Non-null when we have an outstanding nonce
@@ -4212,6 +4215,7 @@ public class ChunkBlazerPlugin extends Plugin
 			// the higher of the two (it only grows), and the balance falls out.
 			adoptServerSpend(pdata);
 			adoptServerBossTokens(pdata);
+			apiClient.setSyncGzip(pdata != null && pdata.isSyncGzip());
 			// AFTER the monotonic merge, deliberately. The corrupt figure this
 			// repairs is already stored server-side, so running it any earlier
 			// would just see the server's copy restored over the top of it. The
@@ -4360,6 +4364,16 @@ public class ChunkBlazerPlugin extends Plugin
 			{
 				req.setCompletedTargets(targets.targets);
 			}
+			// The whole save goes up each time, which on a slow upload can hold up the
+			// game's own packets for seconds. Don't resend one the server already has.
+			req.setTimestamp(0);
+			String body = gson.toJson(req);
+			long now = System.currentTimeMillis();
+			if (body.equals(lastSyncedBody) && now - lastSyncSuccessMs < SYNC_KEEPALIVE_MS)
+			{
+				return;
+			}
+			req.setTimestamp(now);
 			apiClient.syncPlayerState(req)
 				.thenAccept(resp ->
 				{
@@ -4381,6 +4395,7 @@ public class ChunkBlazerPlugin extends Plugin
 					if (resp != null && resp.isSuccess())
 					{
 						lastSyncSuccessMs = System.currentTimeMillis();
+						lastSyncedBody = body;
 					}
 					if (resp != null && resp.isSuccess() && targets != null)
 					{
@@ -4460,7 +4475,6 @@ public class ChunkBlazerPlugin extends Plugin
 			.gameMode(modeName)
 			.combatLevel(local != null ? local.getCombatLevel() : 0)
 			.totalLevel(client.getTotalLevel())
-			.currentRegionId(lastRegionId)
 			.unlockedRegions(unlocked)
 			.activeTaskId(activeTask != null ? activeTask.getTaskId() : null)
 			.activeTaskProgress(0)
@@ -5566,33 +5580,6 @@ public class ChunkBlazerPlugin extends Plugin
 	}
 
 
-	/**
-	 * Get list of completed tasks with full info including region.
-	 */
-	public List<CompletedTaskInfo> getCompletedTasksWithInfo()
-	{
-		Set<String> completedIds = getCompletedTaskIds();
-		List<CompletedTaskInfo> completedTasks = new ArrayList<>();
-
-		for (String taskId : completedIds)
-		{
-			NuzlockeTask task = findTaskById(taskId);
-			if (task != null)
-			{
-				int regionId = findRegionForTask(taskId);
-				// Global tasks belong to no chunk, so findRegionForTask returns
-				// -1 and getRegionName renders "Unknown Region (-1)". Label them
-				// for what they are instead of showing a broken region. Same
-				// string as the area bucket so the Area and Chunk filters agree.
-				String regionName = globalTaskIds.contains(taskId)
-					? GLOBAL_AREA_NAME
-					: getRegionName(regionId);
-				completedTasks.add(new CompletedTaskInfo(taskId, regionId, regionName, task));
-			}
-		}
-
-		return completedTasks;
-	}
 
 	/**
 	 * Find which region a task was rolled in.

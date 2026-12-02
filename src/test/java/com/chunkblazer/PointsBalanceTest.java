@@ -1,8 +1,13 @@
 package com.chunkblazer;
 
+import com.chunkblazer.api.PlayerLoginResponse;
+import com.google.gson.Gson;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -428,5 +433,91 @@ class PointsBalanceTest
 		invoke("recomputePointsBalance", new Class<?>[]{});
 		assertEquals(SWITCH_EARNED - repaired, capturedInt("totalPoints"),
 			"earned 414 minus the repaired curve spend; the old code pinned this at 0");
+	}
+
+	// --- Moving to a new computer ------------------------------------------
+
+	private static final int MOVED_EARNED = 189;
+	private static final int MOVED_PAID_CHUNKS = 55;
+	private static final int MOVED_SPENT = 145;
+	private static final int MOVED_INFLATED_SPENT = 188;
+	private static final String MOVED_RESET_JSON = "{\"points_spent\":145,\"spend_reset\":1}";
+
+	/** Everything the server holds for the account, with the spend it has on record. */
+	private PlayerLoginResponse.PlayerData accountOnServer(int spent)
+	{
+		List<String> tasks = new ArrayList<>();
+		for (int i = 0; i < MOVED_EARNED; i++)
+		{
+			tasks.add("task_" + i);
+		}
+		PlayerLoginResponse.PlayerData server = new PlayerLoginResponse.PlayerData();
+		server.setCompletedTasks(tasks);
+		server.setPointsSpent(spent);
+		return server;
+	}
+
+	private void adoptSpend(PlayerLoginResponse.PlayerData server) throws Exception
+	{
+		invoke("adoptServerSpend", new Class<?>[]{PlayerLoginResponse.PlayerData.class}, server);
+		invoke("migrateRepairImpossiblePointsSpent", new Class<?>[]{});
+		invoke("recomputePointsBalance", new Class<?>[]{});
+	}
+
+	/**
+	 * A player moves to a new computer with 1 point earned there. The first login merges
+	 * the server's 189 and must not take "earned 189, balance 1" to mean 188 spent: tasks
+	 * and chunks would come across fine while the balance read 1. The repair can't see it,
+	 * since 188 sits under the 195 ceiling for 55 chunks. The chunks cost 145, leaving 44.
+	 */
+	@Test
+	void firstMergeKeepsBalance() throws Exception
+	{
+		seedEarned(MOVED_EARNED);
+		ownsStartChunkPlusPaid(MOVED_PAID_CHUNKS);
+		setField(plugin, "clientThread", mock(ClientThread.class));
+		when(config.completedTasks()).thenReturn("task_0");
+		when(config.pointsSpent()).thenReturn(0);
+		balanceStoredAs("1");
+		PlayerLoginResponse.PlayerData server = accountOnServer(MOVED_SPENT);
+
+		invoke("mergeCompletedTasksFromServer", new Class<?>[]{PlayerLoginResponse.PlayerData.class}, server);
+		adoptSpend(server);
+
+		assertEquals(MOVED_SPENT, capturedInt("pointsSpent"), "spend comes from the server, not the merged gap");
+		assertEquals(MOVED_EARNED - MOVED_SPENT, capturedInt("totalPoints"));
+	}
+
+	/**
+	 * Accounts already hit by that bug can't heal alone: this computer and the server both
+	 * keep the higher spend. An admin's correction arrives as spend_reset, and it has to
+	 * win even though it's lower. Parsed from JSON so the field name is covered too.
+	 */
+	@Test
+	void resetLowersSpend() throws Exception
+	{
+		seedEarned(MOVED_EARNED);
+		ownsStartChunkPlusPaid(MOVED_PAID_CHUNKS);
+		when(config.pointsSpent()).thenReturn(MOVED_INFLATED_SPENT);
+
+		adoptSpend(new Gson().fromJson(MOVED_RESET_JSON, PlayerLoginResponse.PlayerData.class));
+
+		assertEquals(MOVED_SPENT, capturedInt("pointsSpent"));
+		assertEquals(MOVED_EARNED - MOVED_SPENT, capturedInt("totalPoints"));
+	}
+
+	/** Once a reset is seen the maximum is back, so a chunk bought since isn't handed back. */
+	@Test
+	void resetAppliesOnce() throws Exception
+	{
+		seedEarned(MOVED_EARNED);
+		ownsStartChunkPlusPaid(MOVED_PAID_CHUNKS + 1);
+		writes.put("spendReset", "1");
+		when(config.pointsSpent()).thenReturn(MOVED_SPENT + 4);
+
+		adoptSpend(new Gson().fromJson(MOVED_RESET_JSON, PlayerLoginResponse.PlayerData.class));
+
+		assertEquals(MOVED_EARNED - MOVED_SPENT - 4, capturedInt("totalPoints"), "the 4 spent after the reset still counts");
+		assertNoWriteTo("pointsSpent");
 	}
 }

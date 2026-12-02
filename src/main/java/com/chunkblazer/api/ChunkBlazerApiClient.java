@@ -29,10 +29,14 @@ package com.chunkblazer.api;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.zip.GZIPOutputStream;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.Getter;
@@ -71,6 +75,10 @@ public class ChunkBlazerApiClient
 	@Getter
 	@Setter
 	private String playerApiKey;
+
+	/** Gzip sync bodies. Set from login, so an older server never gets one it can't read. */
+	@Setter
+	private volatile boolean syncGzip;
 
 	@Inject
 	public ChunkBlazerApiClient(ChunkBlazerConfig config, Gson gson, OkHttpClient okHttpClient)
@@ -112,9 +120,14 @@ public class ChunkBlazerApiClient
 	/** A POST of {@code json} to our API, carrying the account key when there is one. */
 	private Request request(String path, String apiKey, String json)
 	{
+		return request(path, apiKey, RequestBody.create(JSON, json));
+	}
+
+	private Request request(String path, String apiKey, RequestBody body)
+	{
 		Request.Builder b = new Request.Builder()
 			.url(config.apiBaseUrl() + path)
-			.post(RequestBody.create(JSON, json));
+			.post(body);
 		if (apiKey != null)
 		{
 			b.addHeader("X-API-Key", apiKey);
@@ -161,6 +174,20 @@ public class ChunkBlazerApiClient
 			}
 		});
 		return future;
+	}
+
+	static byte[] gzip(String text)
+	{
+		ByteArrayOutputStream out = new ByteArrayOutputStream(text.length() / 4 + 64);
+		try (GZIPOutputStream z = new GZIPOutputStream(out))
+		{
+			z.write(text.getBytes(StandardCharsets.UTF_8));
+		}
+		catch (IOException e)
+		{
+			throw new UncheckedIOException(e);
+		}
+		return out.toByteArray();
 	}
 
 	/** The key authenticated calls send. Never null. */
@@ -473,13 +500,6 @@ public class ChunkBlazerApiClient
 		return reportTask("/api/v1/events/npc-kill", report, report.getTaskId());
 	}
 
-	/**
-	 * Report a skill level/XP change for verification.
-	 */
-	public CompletableFuture<TaskVerificationResponse> reportSkillChange(SkillChangeReport report)
-	{
-		return reportTask("/api/v1/events/skill-change", report, report.getTaskId());
-	}
 
 	/**
 	 * Report item equipped for verification.
@@ -516,7 +536,13 @@ public class ChunkBlazerApiClient
 
 		CompletableFuture<PlayerSyncResponse> future = new CompletableFuture<>();
 
-		Request httpRequest = request("/api/v1/player/sync", currentApiKey(), gson.toJson(request));
+		// The sync body is the whole save, and its task lists shrink several times over.
+		String json = gson.toJson(request);
+		boolean gzipped = syncGzip;
+		Request httpRequest = gzipped
+			? request("/api/v1/player/sync", currentApiKey(), RequestBody.create(JSON, gzip(json)))
+				.newBuilder().header("Content-Encoding", "gzip").build()
+			: request("/api/v1/player/sync", currentApiKey(), json);
 
 		enqueueGated(httpRequest, new Callback()
 		{
@@ -549,6 +575,11 @@ public class ChunkBlazerApiClient
 					else
 					{
 						log.warn("Player sync returned error {}: {}", response.code(), body);
+						if (gzipped && (response.code() == 400 || response.code() == 415))
+						{
+							// Something on the way may have mangled it: plain JSON from now on.
+							syncGzip = false;
+						}
 						future.complete(failedSync(
 							ApiOutcome.classify(response.code(), errorCode(gson, body)),
 							parseRetryAfterMs(response.header("Retry-After"))));
